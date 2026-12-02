@@ -58,10 +58,26 @@ expect {
     exp_continue
   }
   -re $prompt {
-    send "sudo touch /var/log/test\r"
+    send "sudo /opt/zram-config/tests/test-edge-cases.bash\r"
   }
   timeout { puts "\nTest failed: timed out running install tests."; exit 1 }
   eof { puts "\nTest failed: QEMU exited during install tests."; exit 1 }
+}
+
+# Edge case tests
+expect {
+  -re "Test failed:.*$" {
+    set retval 1
+    exp_continue
+  }
+  "Edge case tests passed." {
+    exp_continue
+  }
+  -re $prompt {
+    send "sudo touch /var/log/test\r"
+  }
+  timeout { puts "\nTest failed: timed out running edge case tests."; exit 1 }
+  eof { puts "\nTest failed: QEMU exited during edge case tests."; exit 1 }
 }
 
 # Uninstall tests
