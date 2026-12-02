@@ -5,11 +5,24 @@ timestamp() { printf "%(%FT%T%z)T\\n" "-1"; }
 log() {
     local log_level="$1"
     local log_message="$2"
-    if [[ $2 != "ERR" ]]; then
+    if [[ $log_level != "ERR" ]]; then
         echo "$(timestamp) | $log_level | ${FUNCNAME[1]}: $log_message" >> "$ZLOG"
     else
-        echo "$(timestamp) | $log_level | ${FUNCNAME[1]}: $log_message Exiting!" | tee -a "$ZLOG"
+        echo "$(timestamp) | $log_level | ${FUNCNAME[1]}: $log_message" | tee -a "$ZLOG"
     fi
+}
+
+releaseZdevice() {
+    echo 1 > "/sys/block/zram${RAM_DEV}/reset"
+    echo "$RAM_DEV" > /sys/class/zram-control/hot_remove
+}
+
+# Derive a unique bind directory name from the full target path so that targets
+# sharing a basename (e.g. /var/log and /srv/app/log) do not collide.
+bindDirName() {
+    local name="${1#/}"
+    name="${name//%/%25}"
+    echo "${name//\//%2F}.bind"
 }
 
 createZdevice() {
@@ -47,8 +60,7 @@ createZdevice() {
         retVal=1
     fi
     if [[ $retVal -ne 0 ]]; then
-        echo 1 > "/sys/block/zram${RAM_DEV}/reset"
-        echo "$RAM_DEV" > /sys/class/zram-control/hot_remove
+        releaseZdevice
         return 1
     fi
 
@@ -61,21 +73,23 @@ createZdevice() {
 
 createZswap() {
     log "INF" "Beginning creation of swap device."
+    if [[ -z $PRIORITY ]]; then
+        log "ERR" "No swap priority provided in '/etc/ztab'."
+        return 1
+    fi
     createZdevice || return 1
     if ! mkswap --label "zram-config${RAM_DEV}" "/dev/zram${RAM_DEV}" &> /dev/null; then
         log "ERR" "Failed to create swap on /dev/zram${RAM_DEV}."
+        releaseZdevice
         return 1
     fi
-
-    if [[ -n $PRIORITY ]]; then
-        if ! swapon -p "$PRIORITY" "/dev/zram${RAM_DEV}" &> /dev/null; then
-            log "ERR" "Failed to swapon on /dev/zram${RAM_DEV}."
-            return 1
-        fi
-    else
-        log "ERR" "No swap priority provided for /dev/zram${RAM_DEV}."
+    if ! swapon -p "$PRIORITY" "/dev/zram${RAM_DEV}" &> /dev/null; then
+        log "ERR" "Failed to swapon on /dev/zram${RAM_DEV}."
+        releaseZdevice
         return 1
     fi
+    # Record the device as soon as it is active so that stop always removes it
+    echo "swap      zram${RAM_DEV}" >> "$TMPDIR"/zram-device-list
 
     if [[ -n $PAGE_CLUSTER ]]; then
         if ! sysctl vm.page-cluster="$PAGE_CLUSTER"; then
@@ -95,7 +109,6 @@ createZswap() {
         log "INF" "No swappiness provided for /dev/zram${RAM_DEV}."
     fi
 
-    echo "swap      zram${RAM_DEV}" >> "$TMPDIR"/zram-device-list
     log "INF" "Completed swap device creation."
 }
 
@@ -107,7 +120,7 @@ createZdir() {
     local dirFSType
     local retVal=0
 
-    log "INF" "Beginning creation of ${ZDIR}/zram${RAM_DEV}." >> "$ZLOG"
+    log "INF" "Beginning creation of zram directory for ${TARGET_DIR}."
     if [[ -z $BIND_DIR ]]; then
         log "ERR" "No bind directory provided in '/etc/ztab'."
         return 1
@@ -125,10 +138,12 @@ createZdir() {
 
     if ! mount --bind "${TARGET_DIR}/" "${ZDIR}/${BIND_DIR}/" &> /dev/null; then
         log "ERR" "Failed to bind mount ${TARGET_DIR} to ${ZDIR}/${BIND_DIR}."
+        rmdir "${ZDIR}/${BIND_DIR}" &> /dev/null
         return 1
     fi
     if ! mount --make-private "${ZDIR}/${BIND_DIR}/" &> /dev/null; then
         log "ERR" "Failed to make ${ZDIR}/${BIND_DIR} private."
+        undoZdir "bind"
         return 1
     fi
 
@@ -136,25 +151,40 @@ createZdir() {
     dirFSType="$(awk -v a="${ZDIR}/${BIND_DIR}" '$2 == a {print $3}' /proc/mounts | head -1)"
     log "DBG" "Directory settings - ${dirMountOpt} ${dirFSType}."
 
-    createZdevice || return 1
+    if ! createZdevice; then
+        undoZdir "bind"
+        return 1
+    fi
 
     # shellcheck disable=SC2086
     if ! ([[ -x $(command -v mkfs.$dirFSType) ]] && mkfs.$dirFSType "/dev/zram${RAM_DEV}" &> /dev/null); then
         log "ERR" "Failed to create filesystem on /dev/zram${RAM_DEV}."
+        undoZdir "device"
         return 1
     fi
     mkdir -p "${ZDIR}/zram${RAM_DEV}"
-    mount --types "$dirFSType" -o "$dirMountOpt" "/dev/zram${RAM_DEV}" "${ZDIR}/zram${RAM_DEV}/" &> /dev/null || retVal=1
+    if ! mount --types "$dirFSType" -o "$dirMountOpt" "/dev/zram${RAM_DEV}" "${ZDIR}/zram${RAM_DEV}/" &> /dev/null; then
+        log "ERR" "Failed to mount /dev/zram${RAM_DEV} on ${ZDIR}/zram${RAM_DEV}."
+        undoZdir "device"
+        return 1
+    fi
     mkdir -p "${ZDIR}/zram${RAM_DEV}/upper" "${ZDIR}/zram${RAM_DEV}/workdir" "$TARGET_DIR"
-    mount --types overlay -o "redirect_dir=on,metacopy=on,lowerdir=${ZDIR}/${BIND_DIR},upperdir=${ZDIR}/zram${RAM_DEV}/upper,workdir=${ZDIR}/zram${RAM_DEV}/workdir" "overlay${RAM_DEV}" "$TARGET_DIR" &> /dev/null || retVal=1
-    chown "${dirUser}:${dirGroup}" "${ZDIR}/zram${RAM_DEV}/upper" "${ZDIR}/zram${RAM_DEV}/workdir" "$TARGET_DIR" &> /dev/null || retVal=1
-    chmod "$dirPerm" "${ZDIR}/zram${RAM_DEV}/upper" "${ZDIR}/zram${RAM_DEV}/workdir" "$TARGET_DIR" &> /dev/null || retVal=1
-    if [[ $retVal -ne 0 ]]; then
-        log "ERR" "Failed to setup and mount ${ZDIR}/zram${RAM_DEV}."
+    if ! mount --types overlay -o "redirect_dir=on,metacopy=on,lowerdir=${ZDIR}/${BIND_DIR},upperdir=${ZDIR}/zram${RAM_DEV}/upper,workdir=${ZDIR}/zram${RAM_DEV}/workdir" "overlay${RAM_DEV}" "$TARGET_DIR" &> /dev/null; then
+        log "ERR" "Failed to mount overlay on ${TARGET_DIR}."
+        undoZdir "mount"
         return 1
     fi
 
-    echo "${ZTYPE}      zram${RAM_DEV}      ${TARGET_DIR}" >> "$TMPDIR"/zram-device-list
+    # The overlay is live and may receive writes from here on, so record it now
+    # to guarantee that stop merges it back to persistent storage.
+    echo "${ZTYPE}      zram${RAM_DEV}      ${TARGET_DIR}      ${BIND_DIR}" >> "$TMPDIR"/zram-device-list
+
+    chown "${dirUser}:${dirGroup}" "${ZDIR}/zram${RAM_DEV}/upper" "${ZDIR}/zram${RAM_DEV}/workdir" "$TARGET_DIR" &> /dev/null || retVal=1
+    chmod "$dirPerm" "${ZDIR}/zram${RAM_DEV}/upper" "${ZDIR}/zram${RAM_DEV}/workdir" "$TARGET_DIR" &> /dev/null || retVal=1
+    if [[ $retVal -ne 0 ]]; then
+        log "ERR" "Failed to set ownership and permissions on ${TARGET_DIR}."
+        return 1
+    fi
 
     if [[ $ZTYPE == "log" ]] && [[ -n $OLDLOG_DIR ]]; then
         echo -e "olddir ${OLDLOG_DIR}\\ncreateolddir 755 root root\\nrenamecopy" > /etc/logrotate.d/00_oldlog
@@ -162,6 +192,24 @@ createZdir() {
         log "INF" "No oldlog directory provided, skipping oldlog configuration."
     fi
     log "INF" "Creation of ${ZDIR}/zram${RAM_DEV} complete."
+}
+
+# Roll back a partially created zram directory. The stage names the last step
+# that succeeded: bind (bind mount), device (zram device), mount (zram mount).
+undoZdir() {
+    case "$1" in
+        mount)
+            umount "${ZDIR}/zram${RAM_DEV}/" &> /dev/null
+            ;&
+        device)
+            rm -rf "${ZDIR:?}/zram${RAM_DEV}"
+            releaseZdevice
+            ;&
+        bind)
+            umount "${ZDIR}/${BIND_DIR}/" &> /dev/null
+            rmdir "${ZDIR}/${BIND_DIR}" &> /dev/null
+            ;;
+    esac
 }
 
 mergeOverlay() {
@@ -208,14 +256,27 @@ removeZdevice() {
     log "INF" "Completed removal of device /dev/${ZRAM_DEV}."
 }
 
+# Unmount $1, retrying while it is busy. A lazy unmount is only attempted when
+# $2 is "lazy": a lazily detached overlay keeps accepting writes into its upper
+# directory, so it must never be used on a target that is about to be merged
+# unless the system is shutting down and the data would be lost anyway.
 umountTarget() {
-    if ! umount "$1/" &> /dev/null; then
-        log "WRN" "Failed to umount $1, trying one more time lazily."
-        if ! umount --lazy "$1/" &> /dev/null; then
-            log "ERR" "Failed to umount $1."
+    local count=0
+
+    mountpoint -q "$1" || return 0
+    until umount "$1/" &> /dev/null; do
+        if [[ $count -ge 3 ]]; then
+            if [[ $2 == "lazy" ]]; then
+                log "WRN" "Failed to umount $1, unmounting lazily."
+                umount --lazy "$1/" &> /dev/null && return 0
+            fi
+            log "ERR" "Failed to umount $1, it is still in use."
             return 1
         fi
-    fi
+        log "WRN" "Failed to umount $1, trying again in 1 second."
+        count=$(( count + 1 ))
+        sleep 1
+    done
 }
 
 removeZdir() {
@@ -223,7 +284,6 @@ removeZdir() {
 
     log "INF" "Beginning merge of device /dev/${ZRAM_DEV}."
 
-    [[ -n $OLDLOG_DIR ]] && rm -f /etc/logrotate.d/00_oldlog
     [[ -z $TARGET_DIR ]] && retVal=1
     [[ -z $ZRAM_DEV ]] && retVal=1
     [[ -z $BIND_DIR ]] && retVal=1
@@ -232,15 +292,23 @@ removeZdir() {
         return 1
     fi
 
-    umountTarget "$TARGET_DIR"
+    # Only fall back to a lazy unmount of the target during shutdown, when
+    # merging a still busy overlay is better than losing its contents.
+    umountTarget "$TARGET_DIR" "${SHUTDOWN:+lazy}" || return 1
 
-    mergeOverlay || return 1
+    # If a previous stop already merged and unmounted the zram filesystem,
+    # there is nothing left to merge.
+    if mountpoint -q "${ZDIR}/${ZRAM_DEV}"; then
+        mergeOverlay || return 1
+    fi
 
-    umountTarget "${ZDIR}/${ZRAM_DEV}" || return 1
+    umountTarget "${ZDIR}/${ZRAM_DEV}" "lazy" || return 1
     rm -rf "${ZDIR:?}/${ZRAM_DEV}"
 
-    umountTarget "${ZDIR}/${BIND_DIR}" || return 1
+    umountTarget "${ZDIR}/${BIND_DIR}" "lazy" || return 1
     rm -rf "${ZDIR:?}/${BIND_DIR}"
+
+    [[ $ZTYPE == "log" ]] && rm -f /etc/logrotate.d/00_oldlog
 
     log "INF" "Completed merge of device /dev/${ZRAM_DEV}."
 
@@ -261,17 +329,24 @@ removeZswap() {
 }
 
 syncZdir() {
+    local retVal=0
+
     log "INF" "Beginning sync of device /dev/${ZRAM_DEV}."
 
+    # Never unmount lazily here, the overlay is mounted again right after the
+    # merge and a detached overlay sharing the same upperdir would corrupt it.
     umountTarget "$TARGET_DIR" || return 1
 
-    mergeOverlay || return 1
+    # Remount the overlay even if the merge failed, otherwise new writes would
+    # bypass zram and the unmerged changes would be hidden.
+    mergeOverlay || retVal=1
 
     mkdir -p "${ZDIR}/${ZRAM_DEV}/upper" "${ZDIR}/${ZRAM_DEV}/workdir" "$TARGET_DIR"
-    if ! mount --types overlay -o "redirect_dir=on,lowerdir=${ZDIR}/${BIND_DIR},upperdir=${ZDIR}/${ZRAM_DEV}/upper,workdir=${ZDIR}/${ZRAM_DEV}/workdir" "overlay${ZRAM_DEV//[!0-9]/}" "$TARGET_DIR" &> /dev/null; then
+    if ! mount --types overlay -o "redirect_dir=on,metacopy=on,lowerdir=${ZDIR}/${BIND_DIR},upperdir=${ZDIR}/${ZRAM_DEV}/upper,workdir=${ZDIR}/${ZRAM_DEV}/workdir" "overlay${ZRAM_DEV//[!0-9]/}" "$TARGET_DIR" &> /dev/null; then
         log "ERR" "Failed to remount overlay for ${ZDIR}/${BIND_DIR}."
         return 1
     fi
+    [[ $retVal -ne 0 ]] && return 1
 
     log "INF" "Completed sync of device /dev/${ZRAM_DEV}."
 }
@@ -295,7 +370,7 @@ pruneStaleEntries() {
             if [[ $1 == "swap" ]] && awk -v d="/dev/${dev}" '$1 == d {f=1} END {exit !f}' /proc/swaps; then
                 echo "$line" >> "$TMPDIR"/zram-device-list.new
                 continue
-            elif [[ $1 != "swap" ]] && awk -v t="$target" '$2 == t && $3 == "overlay" {f=1} END {exit !f}' /proc/mounts; then
+            elif [[ $1 != "swap" ]] && { awk -v t="$target" '$2 == t && $3 == "overlay" {f=1} END {exit !f}' /proc/mounts || mountpoint -q "${ZDIR}/${dev}"; }; then
                 echo "$line" >> "$TMPDIR"/zram-device-list.new
                 continue
             fi
@@ -392,11 +467,19 @@ fi
 # See https://github.com/ecdye/zram-config/pull/126 for more information
 sed -i -E 's/(\tbind_dir|\t\/\w*\.bind)//g' /etc/ztab
 
+ACTION="$1"
 case "$1" in
     start)
         log "INF" "Starting services."
         pruneStaleEntries
         ZTAB_EMPTY="true"
+        # Swap entries are not tied to a path, so match them by position: the
+        # Nth swap entry in ztab is considered running if N swaps are listed.
+        existingSwaps=0
+        swapIndex=0
+        if [[ -s "$TMPDIR"/zram-device-list ]]; then
+            existingSwaps="$(awk '$1 == "swap"' "$TMPDIR"/zram-device-list | wc -l)"
+        fi
         while read -r line; do
             case "$line" in
                 "#"*)
@@ -417,16 +500,18 @@ case "$1" in
                     ALG="$2"
                     MEM_SIZE="$3"
                     DISK_SIZE="$4"
-                    if [[ -s "$TMPDIR"/zram-device-list ]]; then
-                        if [[ $1 == "swap" ]]; then
-                            entry="$(grep "^swap" "$TMPDIR"/zram-device-list)"
-                        else
-                            entry="$(grep "${1}.*${5}" "$TMPDIR"/zram-device-list)"
+                    entry=""
+                    if [[ $1 == "swap" ]]; then
+                        swapIndex=$(( swapIndex + 1 ))
+                        if [[ $swapIndex -le $existingSwaps ]]; then
+                            entry="$(awk -v n="$swapIndex" '$1 == "swap" && ++i == n' "$TMPDIR"/zram-device-list)"
                         fi
-                        if [[ -n $entry ]]; then
-                            log "WRN" "Entry ${entry} already exists as a zram device, skipping recreation of device."
-                            continue
-                        fi
+                    elif [[ -s "$TMPDIR"/zram-device-list ]]; then
+                        entry="$(awk -v t="$5" '$1 != "swap" && $3 == t' "$TMPDIR"/zram-device-list)"
+                    fi
+                    if [[ -n $entry ]]; then
+                        log "WRN" "Entry ${entry} already exists as a zram device, skipping recreation of device."
+                        continue
                     fi
 
                     case "$1" in
@@ -434,15 +519,15 @@ case "$1" in
                             PRIORITY="$5"
                             PAGE_CLUSTER="$6"
                             SWAPPINESS="$7"
-                            createZswap
+                            createZswap || FAILED="true"
                             ;;
 
                         dir|log)
                             TARGET_DIR="$5"
-                            BIND_DIR="$(basename "$TARGET_DIR").bind"
+                            BIND_DIR="$(bindDirName "$TARGET_DIR")"
                             OLDLOG_DIR="$6"
                             serviceConfiguration "stop"
-                            createZdir
+                            createZdir || FAILED="true"
                             ;;
                     esac
                     ;;
@@ -451,6 +536,16 @@ case "$1" in
         if [[ $ZTAB_EMPTY == "true" ]]; then
             log "ERR" "Cannot begin start, '/etc/ztab' is empty and needs to be configured."
             exit 1
+        fi
+        # Only report failure when nothing is running. If start fails, neither
+        # systemd nor OpenRC runs stop at shutdown, and any device that was
+        # created would never be merged back to persistent storage.
+        if [[ $FAILED == "true" ]]; then
+            if [[ -s "$TMPDIR"/zram-device-list ]]; then
+                log "WRN" "Some zram devices failed to start, see ${ZLOG} for details."
+            else
+                EXIT_CODE=1
+            fi
         fi
         ;;
 
@@ -461,6 +556,7 @@ case "$1" in
             exit 0
         fi
         tac "$TMPDIR"/zram-device-list > "$TMPDIR"/zram-device-list.rev
+        : > "$TMPDIR"/zram-device-list.failed
         while read -r line; do
             case "$line" in
                 "#"*)
@@ -476,24 +572,36 @@ case "$1" in
                 *)
                     # shellcheck disable=SC2086
                     set -- $line
+                    failed="false"
                     case "$1" in
                         swap)
                             ZRAM_DEV="$2"
-                            removeZswap
+                            removeZswap || failed="true"
                             ;;
 
                         dir|log)
+                            ZTYPE="$1"
                             ZRAM_DEV="$2"
                             TARGET_DIR="$3"
-                            BIND_DIR="$(basename "$TARGET_DIR").bind"
+                            BIND_DIR="${4:-$(basename "$TARGET_DIR").bind}"
                             serviceConfiguration "stop"
-                            removeZdir
+                            removeZdir || failed="true"
                             ;;
                     esac
+                    [[ $failed == "true" ]] && echo "$line" >> "$TMPDIR"/zram-device-list.failed
                     ;;
             esac
         done < "$TMPDIR"/zram-device-list.rev
-        rm -f "$TMPDIR"/zram-device-list.rev "$TMPDIR"/zram-device-list
+        if [[ -s "$TMPDIR"/zram-device-list.failed ]]; then
+            # Keep devices that failed to stop so that they can still be found
+            # and merged back to persistent storage by a later stop or sync.
+            tac "$TMPDIR"/zram-device-list.failed > "$TMPDIR"/zram-device-list
+            log "WRN" "Some zram devices failed to stop and are still listed in ${TMPDIR}/zram-device-list."
+            EXIT_CODE=1
+        else
+            rm -f "$TMPDIR"/zram-device-list
+        fi
+        rm -f "$TMPDIR"/zram-device-list.rev "$TMPDIR"/zram-device-list.failed
         ;;
 
     sync)
@@ -526,9 +634,9 @@ case "$1" in
                             if [[ -z "$ONLY_TARGET" ]] || [[ $ONLY_TARGET == "$3" ]]; then
                                 ZRAM_DEV="$2"
                                 TARGET_DIR="$3"
-                                BIND_DIR="$(basename "$TARGET_DIR").bind"
+                                BIND_DIR="${4:-$(basename "$TARGET_DIR").bind}"
                                 [[ -z $SHUTDOWN ]] && serviceConfiguration "stop"
-                                syncZdir
+                                syncZdir || EXIT_CODE=1
                             fi
                             ;;
                     esac
@@ -543,6 +651,9 @@ case "$1" in
         exit 0
         ;;
 esac
-[[ -z $SHUTDOWN ]] && serviceConfiguration "start"
+if [[ -z $SHUTDOWN ]] && ! serviceConfiguration "start" && [[ $ACTION != "start" ]]; then
+    EXIT_CODE=1
+fi
+exit "${EXIT_CODE:-0}"
 
 # vim: ts=4 sts=4 sw=4 et
