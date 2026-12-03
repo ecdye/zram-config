@@ -29,9 +29,11 @@ if [[ -s /usr/local/sbin/zram-config ]] || [[ -s /usr/sbin/zram-config ]]; then
     exit 1
 fi
 
-if [[ $OS == "alpine" ]] && ! [[ "$(apk info 2> /dev/null | grep -E '^(gcc|meson|fts-dev|linux-headers|util-linux-misc|musl-dev)' | tr '\n' ' ')" == "fts-dev gcc meson util-linux-misc musl-dev linux-headers " ]]; then
-    echo "Installing needed packages (gcc, meson, fts-dev, linux-headers, util-linux-misc, musl-dev)"
-    apk add gcc meson fts-dev linux-headers util-linux-misc musl-dev || exit 1
+if [[ $OS == "alpine" ]]; then
+    if ! [[ "$(apk info 2> /dev/null | grep -E '^(gcc|meson|fts-dev|linux-headers|util-linux-misc|musl-dev)' | tr '\n' ' ')" == "fts-dev gcc meson util-linux-misc musl-dev linux-headers " ]]; then
+        echo "Installing needed packages (gcc, meson, fts-dev, linux-headers, util-linux-misc, musl-dev)"
+        apk add gcc meson fts-dev linux-headers util-linux-misc musl-dev || exit 1
+    fi
 elif ! dpkg -s 'gcc' 'meson' 'libc6-dev' &> /dev/null; then
     echo "Installing needed packages (gcc, meson, libc6-dev)"
     apt-get install --yes gcc meson libc6-dev || exit 1
@@ -78,13 +80,17 @@ mandb --quiet
 echo "Starting zram-config service"
 if [[ "$OS" == "alpine" ]]; then
     rc-update add zram-config boot
-    rc-service zram-config start
+    if ! rc-service zram-config start; then
+        echo "ERROR: zram-config service failed to start, see /usr/local/share/zram-config/log/zram-config.log for details."
+        exit 1
+    fi
 else
     systemctl daemon-reload
-    systemctl enable --now zram-config.service
-    until [[ $(systemctl show -p SubState --value zram-config) == "exited" ]]; do
-        sleep 5
-    done
+    # A oneshot unit's start job only finishes once ExecStart has exited
+    if ! systemctl enable --now zram-config.service; then
+        echo "ERROR: zram-config service failed to start, see 'journalctl -u zram-config.service' for details."
+        exit 1
+    fi
 fi
 
 echo "#####     zram-config is now installed and running     #####"

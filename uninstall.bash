@@ -12,8 +12,16 @@ if ! [[ -f /usr/local/sbin/zram-config || -f /usr/sbin/zram-config ]]; then
     exit 1
 fi
 
+# The installed copy of this script lives in /usr/local/share/zram-config,
+# which is deleted below, so save the log archive somewhere that survives.
+LOG_ARCHIVE="${BASEDIR}/logs.tar.gz"
+if [[ $BASEDIR == "/usr/local/share/zram-config"* ]]; then
+    LOG_ARCHIVE="/root/zram-config-logs.tar.gz"
+fi
+
 zram-config "stop"
-tar -czf "${BASEDIR}/logs.tar.gz" -C /usr/local/share/zram-config/log .
+tar -czf "$LOG_ARCHIVE" -C /usr/local/share/zram-config/log .
+echo "Saved zram-config logs to ${LOG_ARCHIVE}"
 if [[ $OS == "alpine" ]]; then
     rc-service zram-config stop
     rc-update del zram-config boot
@@ -33,7 +41,7 @@ else
     systemctl daemon-reload
     rm -f /usr/local/sbin/zram-config
 fi
-rm -f /etc/logrotate.d/zram-config
+rm -f /etc/logrotate.d/zram-config /etc/logrotate.d/00_oldlog
 rm -f /etc/ztab
 rm -rf /usr/local/lib/zram-config /run/zram-config
 rm -rf /usr/local/share/zram-config

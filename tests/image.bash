@@ -20,11 +20,25 @@ imageFile() {
 
 if [[ $1 == "setup" ]]; then
     if ! [[ -f $3 ]]; then
-        curl -s -L "https://downloads.raspberrypi.org/raspios_lite_armhf_latest" -o "$2"
-        curl -s "$(curl "https://downloads.raspberrypi.org/raspios_lite_armhf_latest" -s -L -I  -o /dev/null -w '%{url_effective}')".sig -o "${2}.sig"
-        gpg -q --keyserver keyserver.ubuntu.com --recv-key 0x8738CD6B956F460C
-        gpg -q --trust-model always --verify "${2}.sig" "$2"
-        xz "$2" -d
+        # Raspberry Pi Downloads Signing Keys, pinned by full fingerprint and
+        # kept in a separate keyring so that only they can verify the image.
+        # The 2025 key signs images released from late 2026 onwards.
+        signingKeys=(
+            "54C3DD610D9D1B4AF82A37758738CD6B956F460C"
+            "F4AADD86C4687D69AE04543E796C114AD12B2292"
+        )
+        GNUPGHOME="$(mktemp -d)"
+        export GNUPGHOME
+        curl -sf -L "https://downloads.raspberrypi.org/raspios_lite_armhf_latest" -o "$2" || exit 1
+        curl -sf "$(curl "https://downloads.raspberrypi.org/raspios_lite_armhf_latest" -s -L -I  -o /dev/null -w '%{url_effective}')".sig -o "${2}.sig" || exit 1
+        gpg -q --keyserver keyserver.ubuntu.com --recv-keys "${signingKeys[@]}" || exit 1
+        if ! gpg -q --trust-model always --verify "${2}.sig" "$2"; then
+            echo "ERROR: Signature verification failed for ${2}."
+            exit 1
+        fi
+        rm -rf "$GNUPGHOME"
+        unset GNUPGHOME
+        xz "$2" -d || exit 1
     fi
     qemu-img resize -f raw "$3" 4G
     echo ", +" | sfdisk -N 2 "$3"
