@@ -7,6 +7,7 @@
 
 ZC="/usr/local/sbin/zram-config"
 LIST="/run/zram-config/zram-device-list"
+ZLOG="/usr/local/share/zram-config/log/zram-config.log"
 ZDIR="/opt/zram"
 ROOT="/opt/zram-edge-tests"
 FAILDIR="/run/zram-edge-tests"
@@ -208,11 +209,22 @@ fi
 # trusted.overlay.metacopy xattr to persistent storage, after which the file
 # could no longer be accessed through the overlay. Start must repair such a
 # file, and chown followed by sync and stop must not leave the marker behind.
+# A file renamed with metacopy=on may have lost its data, which start must log.
+# Renaming a file and moving it to a new directory must keep its contents.
 mkdir -p "$ROOT"/meta
 echo "damaged" > "$ROOT"/meta/damaged
 echo "chowned" > "$ROOT"/meta/chowned
+echo "renamed" > "$ROOT"/meta/renamed
+echo "moved" > "$ROOT"/meta/moved
+echo "renamed2" > "$ROOT"/meta/renamed2
+echo "moved2" > "$ROOT"/meta/moved2
+echo "lost" > "$ROOT"/meta/lost
 if ! setfattr --name=trusted.overlay.metacopy --value="" "$ROOT"/meta/damaged; then
     fail "could not set up the damaged file for the metacopy test."
+fi
+if ! setfattr --name=trusted.overlay.metacopy --value="" "$ROOT"/meta/lost ||
+    ! setfattr --name=trusted.overlay.redirect --value="original" "$ROOT"/meta/lost; then
+    fail "could not set up the lost file for the metacopy test."
 fi
 writeZtab "dir\tlzo-rle\t20M\t60M\t${ROOT}/meta"
 if ! "$ZC" start; then
@@ -224,14 +236,29 @@ fi
 if [[ "$(cat "$ROOT"/meta/damaged 2>&1)" != "damaged" ]]; then
     fail "file with a metacopy marker on persistent storage not repaired by start."
 fi
+if ! grep -q "Contents of .*/lost are probably lost" "$ZLOG"; then
+    fail "start did not warn about a file that lost its contents."
+fi
+if grep -q "Contents of .*/damaged are probably lost" "$ZLOG"; then
+    fail "start warned about lost contents of a repairable file."
+fi
 chown nobody "$ROOT"/meta/chowned
+mv "$ROOT"/meta/renamed "$ROOT"/meta/renamed.1
+mkdir "$ROOT"/meta/new
+mv "$ROOT"/meta/moved "$ROOT"/meta/new/
 if ! "$ZC" sync "${ROOT}/meta"; then
     fail "sync for the metacopy test exited non-zero."
 fi
 if [[ "$(cat "$ROOT"/meta/chowned 2>&1)" != "chowned" ]]; then
     fail "chowned file not readable through the overlay after sync."
 fi
+if [[ "$(cat "$ROOT"/meta/renamed.1 "$ROOT"/meta/new/moved 2>&1 | tr '\n' ' ')" != "renamed moved " ]]; then
+    fail "renamed files not readable through the overlay after sync."
+fi
 chown nobody "$ROOT"/meta/damaged
+mv "$ROOT"/meta/renamed2 "$ROOT"/meta/renamed2.1
+mkdir "$ROOT"/meta/new2
+mv "$ROOT"/meta/moved2 "$ROOT"/meta/new2/
 if ! "$ZC" stop; then
     fail "stop for the metacopy test exited non-zero."
 fi
@@ -244,6 +271,14 @@ fi
 if [[ "$(cat "$ROOT"/meta/chowned "$ROOT"/meta/damaged 2>&1 | tr '\n' ' ')" != "chowned damaged " ]]; then
     fail "file contents changed by the metacopy test."
 fi
+if [[ "$(cat "$ROOT"/meta/{renamed.1,new/moved,renamed2.1,new2/moved2} 2>&1 | tr '\n' ' ')" != "renamed moved renamed2 moved2 " ]]; then
+    fail "contents of renamed files changed on persistent storage."
+fi
+for file in renamed moved renamed2 moved2; do
+    if [[ -e $ROOT/meta/$file ]]; then
+        fail "renamed file '${file}' still exists under its old name."
+    fi
+done
 
 # Restore the original configuration and service.
 mv -f /etc/ztab.orig /etc/ztab
