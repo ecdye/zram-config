@@ -169,7 +169,9 @@ createZdir() {
         return 1
     fi
     mkdir -p "${ZDIR}/zram${RAM_DEV}/upper" "${ZDIR}/zram${RAM_DEV}/workdir" "$TARGET_DIR"
-    if ! mount --types overlay -o "redirect_dir=on,metacopy=on,lowerdir=${ZDIR}/${BIND_DIR},upperdir=${ZDIR}/zram${RAM_DEV}/upper,workdir=${ZDIR}/zram${RAM_DEV}/workdir" "overlay${RAM_DEV}" "$TARGET_DIR" &> /dev/null; then
+    # Repair files damaged by a merge from an overlay mounted with metacopy=on
+    clearMetacopy "${ZDIR}/${BIND_DIR}"
+    if ! mount --types overlay -o "redirect_dir=on,lowerdir=${ZDIR}/${BIND_DIR},upperdir=${ZDIR}/zram${RAM_DEV}/upper,workdir=${ZDIR}/zram${RAM_DEV}/workdir" "overlay${RAM_DEV}" "$TARGET_DIR" &> /dev/null; then
         log "ERR" "Failed to mount overlay on ${TARGET_DIR}."
         undoZdir "mount"
         return 1
@@ -212,12 +214,35 @@ undoZdir() {
     esac
 }
 
+# Remove the overlayfs metacopy marker from all files in a lower directory.
+# Overlays used to be mounted with metacopy=on, which copies up only the
+# metadata of a file on chown or chmod. 'overlay merge' writes such a file back
+# with 'cp --attributes-only --preserve=all', which also copies the
+# trusted.overlay.metacopy xattr to the file on persistent storage. In the lowest
+# layer that marker is never valid: overlayfs then finds no data for the file and
+# fails every access to it with EIO or EPERM, although its data is intact.
+clearMetacopy() {
+    local count
+
+    if ! [[ -x $(command -v getfattr) ]] || ! [[ -x $(command -v setfattr) ]]; then
+        log "WRN" "getfattr or setfattr not found, cannot check $1 for metacopy markers."
+        return 0
+    fi
+    count="$(getfattr --recursive --physical --absolute-names --name=trusted.overlay.metacopy -- "$1" 2> /dev/null | grep -c '^# file: ')"
+    if [[ $count -gt 0 ]]; then
+        find "$1" -xdev -type f -print0 | xargs -0 --no-run-if-empty setfattr --remove=trusted.overlay.metacopy &> /dev/null
+        log "INF" "Removed metacopy marker from ${count} file(s) in $1."
+    fi
+}
+
 mergeOverlay() {
     log "INF" "Beginning merge of ${ZDIR}/${BIND_DIR}."
     if ! overlay merge --force-execution --ignore-mounted --lowerdir="${ZDIR}/${BIND_DIR}" --upperdir="${ZDIR}/${ZRAM_DEV}/upper" &> /dev/null; then
         log "ERR" "Failed to merge ${ZDIR}/${BIND_DIR}."
+        clearMetacopy "${ZDIR}/${BIND_DIR}"
         return 1
     fi
+    clearMetacopy "${ZDIR}/${BIND_DIR}"
     log "INF" "Merge of ${ZDIR}/${BIND_DIR} complete."
 }
 
@@ -342,7 +367,7 @@ syncZdir() {
     mergeOverlay || retVal=1
 
     mkdir -p "${ZDIR}/${ZRAM_DEV}/upper" "${ZDIR}/${ZRAM_DEV}/workdir" "$TARGET_DIR"
-    if ! mount --types overlay -o "redirect_dir=on,metacopy=on,lowerdir=${ZDIR}/${BIND_DIR},upperdir=${ZDIR}/${ZRAM_DEV}/upper,workdir=${ZDIR}/${ZRAM_DEV}/workdir" "overlay${ZRAM_DEV//[!0-9]/}" "$TARGET_DIR" &> /dev/null; then
+    if ! mount --types overlay -o "redirect_dir=on,lowerdir=${ZDIR}/${BIND_DIR},upperdir=${ZDIR}/${ZRAM_DEV}/upper,workdir=${ZDIR}/${ZRAM_DEV}/workdir" "overlay${ZRAM_DEV//[!0-9]/}" "$TARGET_DIR" &> /dev/null; then
         log "ERR" "Failed to remount overlay for ${ZDIR}/${BIND_DIR}."
         return 1
     fi

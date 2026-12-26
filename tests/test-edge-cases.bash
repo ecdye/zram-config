@@ -203,6 +203,46 @@ if [[ $(zramCount) -ne $baseZram ]]; then
     fail "devices left after partial failure stop: $(zramCount) zram devices."
 fi
 
+# Overlays used to be mounted with metacopy=on. A metadata-only change such as
+# chown then left a metacopy file in upper, and merging it copied the
+# trusted.overlay.metacopy xattr to persistent storage, after which the file
+# could no longer be accessed through the overlay. Start must repair such a
+# file, and chown followed by sync and stop must not leave the marker behind.
+mkdir -p "$ROOT"/meta
+echo "damaged" > "$ROOT"/meta/damaged
+echo "chowned" > "$ROOT"/meta/chowned
+setfattr --name=trusted.overlay.metacopy --value="" "$ROOT"/meta/damaged
+writeZtab "dir\tlzo-rle\t20M\t60M\t${ROOT}/meta"
+if ! "$ZC" start; then
+    fail "start for the metacopy test exited non-zero."
+fi
+if findmnt -n -o OPTIONS --mountpoint "$ROOT"/meta | grep -q 'metacopy=on'; then
+    fail "overlay for '${ROOT}/meta' is mounted with metacopy=on."
+fi
+if [[ "$(cat "$ROOT"/meta/damaged 2>&1)" != "damaged" ]]; then
+    fail "file with a metacopy marker on persistent storage not repaired by start."
+fi
+chown nobody "$ROOT"/meta/chowned
+if ! "$ZC" sync "${ROOT}/meta"; then
+    fail "sync for the metacopy test exited non-zero."
+fi
+if [[ "$(cat "$ROOT"/meta/chowned 2>&1)" != "chowned" ]]; then
+    fail "chowned file not readable through the overlay after sync."
+fi
+chown nobody "$ROOT"/meta/damaged
+if ! "$ZC" stop; then
+    fail "stop for the metacopy test exited non-zero."
+fi
+if getfattr --recursive --absolute-names --name=trusted.overlay.metacopy "$ROOT"/meta 2> /dev/null | grep -q '^# file: '; then
+    fail "metacopy marker left on persistent storage after sync and stop."
+fi
+if [[ "$(stat -c '%U' "$ROOT"/meta/chowned "$ROOT"/meta/damaged | tr '\n' ' ')" != "nobody nobody " ]]; then
+    fail "chown through the overlay was not merged to persistent storage."
+fi
+if [[ "$(cat "$ROOT"/meta/chowned "$ROOT"/meta/damaged 2>&1 | tr '\n' ' ')" != "chowned damaged " ]]; then
+    fail "file contents changed by the metacopy test."
+fi
+
 # Restore the original configuration and service.
 mv -f /etc/ztab.orig /etc/ztab
 rm -rf "$ROOT" "$FAILDIR"
