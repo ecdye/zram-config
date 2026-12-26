@@ -211,7 +211,9 @@ fi
 mkdir -p "$ROOT"/meta
 echo "damaged" > "$ROOT"/meta/damaged
 echo "chowned" > "$ROOT"/meta/chowned
-setfattr --name=trusted.overlay.metacopy --value="" "$ROOT"/meta/damaged
+if ! setfattr --name=trusted.overlay.metacopy --value="" "$ROOT"/meta/damaged; then
+    fail "could not set up the damaged file for the metacopy test."
+fi
 writeZtab "dir\tlzo-rle\t20M\t60M\t${ROOT}/meta"
 if ! "$ZC" start; then
     fail "start for the metacopy test exited non-zero."
