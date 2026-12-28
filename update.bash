@@ -17,9 +17,13 @@ if [[ $OS == "alpine" ]]; then
         echo "Installing needed packages (gcc, meson, fts-dev, linux-headers, util-linux-misc, musl-dev)"
         apk add gcc meson fts-dev linux-headers util-linux-misc musl-dev || exit 1
     fi
-elif ! dpkg -s 'gcc' 'meson' 'libc6-dev' &> /dev/null; then
-    echo "Installing needed packages (gcc, meson, libc6-dev)"
-    apt-get install --yes gcc meson libc6-dev || exit 1
+    if ! apk info --installed attr &> /dev/null; then
+        echo "Installing needed package (attr)"
+        apk add attr || exit 1
+    fi
+elif ! dpkg -s 'gcc' 'meson' 'libc6-dev' 'attr' &> /dev/null; then
+    echo "Installing needed packages (gcc, meson, libc6-dev, attr)"
+    apt-get install --yes gcc meson libc6-dev attr || exit 1
 fi
 
 UBUNTU_VERSION="$(grep -o '^VERSION_ID=.*$' /etc/os-release | cut -d'=' -f2 | tr -d '"')"
